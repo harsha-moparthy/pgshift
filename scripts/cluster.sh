@@ -48,6 +48,15 @@ su_psql() {
     psql -h 127.0.0.1 -p "$port" -U "$(whoami)" -d postgres -v ON_ERROR_STOP=1 "$@"
 }
 
+# As su_psql, but against a named database. Needed because some privileges —
+# function EXECUTE among them — are stored in per-database catalogs, so granting
+# them from `postgres` has no effect in the database the tool actually uses.
+su_psql_db() {
+  local port="$1" db="$2"; shift 2
+  PGPASSWORD="$(cat "$RUN/.superpass")" \
+    psql -h 127.0.0.1 -p "$port" -U "$(whoami)" -d "$db" -v ON_ERROR_STOP=1 "$@"
+}
+
 wait_ready() {
   local dir="$1" port="$2" tries=0
   until pg_isready -h 127.0.0.1 -p "$port" -q 2>/dev/null; do
@@ -147,16 +156,28 @@ CREATE DATABASE $DB OWNER $USER;
 SQL
     # pg_stat_replication is superuser-or-pg_monitor. The migrator reads it for
     # the lag signal, so grant the role that exact predefined role rather than
-    # running the tool as a superuser.
+    # running the tool as a superuser. Role membership is cluster-wide, so this one
+    # is correct from any database.
     su_psql "$PRIMARY_PORT" -q -c "GRANT pg_monitor TO $USER;"
+
     # Replay pause/resume so the verification experiment can induce a
     # deterministic amount of replication lag rather than hoping to catch some.
-    # These functions are superuser-only by default; granting EXECUTE on the
-    # primary replicates to the standby (it is a catalog change carried in WAL),
-    # which is why the standby honours pg_wal_replay_pause() called as this role.
-    su_psql "$PRIMARY_PORT" -q -c "GRANT EXECUTE ON FUNCTION pg_wal_replay_pause() TO $USER;"
-    su_psql "$PRIMARY_PORT" -q -c "GRANT EXECUTE ON FUNCTION pg_wal_replay_resume() TO $USER;"
-    su_psql "$PRIMARY_PORT" -q -c "GRANT EXECUTE ON FUNCTION pg_is_wal_replay_paused() TO $USER;"
+    #
+    # These are granted IN THE TARGET DATABASE ($DB), not in postgres, and that is
+    # the whole point of the -d flag here: function privileges live in
+    # pg_proc.proacl, which is a per-database catalog. Granting EXECUTE while
+    # connected to `postgres` leaves the privilege invisible in `$DB`, so the tool
+    # connecting to $DB still gets "42501 permission denied for function
+    # pg_wal_replay_pause". That is a bug this script had, and it stayed hidden
+    # locally because the grant had once been applied to $DB by hand — CI on a
+    # clean machine is what caught it.
+    #
+    # Granting on the primary reaches the standby because the privilege change is a
+    # catalog write carried in WAL, which is why the standby honours
+    # pg_wal_replay_pause() called as this unprivileged role.
+    for fn in "pg_wal_replay_pause()" "pg_wal_replay_resume()" "pg_is_wal_replay_paused()"; do
+      su_psql_db "$PRIMARY_PORT" "$DB" -q -c "GRANT EXECUTE ON FUNCTION $fn TO $USER;"
+    done
     echo "pgshift: primary up on $PRIMARY_PORT (db=$DB user=$USER)"
   fi
 
