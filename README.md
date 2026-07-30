@@ -1,6 +1,6 @@
 # pgshift — zero-downtime schema migration for PostgreSQL
 
-**A phase-gated expand→backfill→verify→cutover→contract migrator in zero-dependency Go, measured against a real primary + streaming replica: it widens a `write-hot` 2-million-row `integer` column to `bigint` with a 3 ms cutover lock and a 206 ms worst-case write stall bounded by `lock_timeout`, where the naive `ALTER TABLE ... TYPE` it replaces stalls every writer for 1,145 ms. Verification runs across the replication lag boundary and fenced on `xmin`: on a correct migration it tolerated 80,000 lagging-row differences and reported zero mismatches, where the naive single-pass verifier raised 20,000 false alarms; against three fault-injected triggers it caught every real divergence. Rollback is demonstrated from all four pre-contract phases, each verified from `pg_catalog` and row checksums.**
+**A phase-gated expand→backfill→verify→cutover→contract migrator in zero-dependency Go, measured against a real primary + streaming replica: it widens a write-hot 2-million-row `integer` column to `bigint` holding its `ACCESS EXCLUSIVE` lock 3–4 ms for a 2.6–8.5 ms write stall — bounded by one `lock_timeout` even under lock contention — where the naive `ALTER TABLE ... TYPE` it replaces stalls every writer for 1,145 ms it cannot avoid. Verification runs across the replication lag boundary fenced on `xmin`: on a correct migration under *deliberately induced* lag it fenced 20,000 lagging-row differences and reported zero mismatches, where the naive single-pass verifier raised 20,000 false alarms; against three fault-injected triggers it caught every real divergence. Rollback is demonstrated from all four pre-contract phases, each verified from `pg_catalog` and row checksums. An adversarial review of the verifier found a false negative that would have certified corrupt data — it is [bug #1](#bugs-found-and-fixed), fixed and pinned by a regression test.**
 
 ---
 
@@ -55,15 +55,22 @@ pgshift fences on `xmin`, the transaction id stamped on each tuple version, whic
 PostgreSQL replicates physically — so the same row version has the same `xmin` on
 both nodes:
 
-- **values differ, `xmin` equal on both nodes** → the replica has replayed the
-  very version the primary shows, and they still disagree. No lag can explain
-  that. **A genuine dual-write defect.**
-- **values differ, `xmin` different** → the nodes are looking at different
-  versions; the replica is simply behind. **Transient.** Re-checked after it
-  catches up.
+The rule is symmetric, and the symmetry is the part that is easy to get wrong:
+**no comparison is evidence about the dual-write unless both nodes are showing the
+same tuple version.**
 
-That distinction is the whole design, and the [verification experiment](#verification-3-real-faults-caught-20000-lag-induced-false-alarms-avoided)
-measures both halves of it.
+- **same version, values agree** → proven equal. Cleared.
+- **same version, values differ** → the replica has replayed the very version the
+  primary shows, and they still disagree. No lag can explain that. **A genuine
+  dual-write defect**, and the verdict is final.
+- **different versions** → nothing is proven, in *either* direction. Re-checked
+  after the replica catches up.
+
+Applying the fence only to the "differ" case leaves a false negative that I shipped
+and then had to fix: a stale replica value that happens to equal the primary's
+unchanged source clears a row that is diverged on the primary right now. See
+[bug #1](#bugs-found-and-fixed). The [verification experiment](#verification-3-real-faults-caught-20000-lag-induced-false-alarms-avoided)
+measures both halves of the design.
 
 ## Zero dependencies, on purpose
 
@@ -101,9 +108,9 @@ Widen `amount integer → bigint` on a 2,000,000-row table.
 
 | | naive `ALTER ... TYPE` (control) | pgshift (treated) |
 |---|---|---|
-| write stall (max gap between commits) | **1,145 ms** | **206 ms** |
-| ...bounded by | the full table rewrite | `lock_timeout` (200 ms) |
-| `ACCESS EXCLUSIVE` lock held | ~1,148 ms | **3 ms** |
+| write stall (max gap between commits) | **1,145 ms** | **2.6 – 8.5 ms** (uncontended) |
+| ...worst case | the full table rewrite, unavoidable | one `lock_timeout` (200 ms), then it yields and retries |
+| `ACCESS EXCLUSIVE` lock held | ~1,148 ms | **3 – 4 ms** |
 | client-visible errors | 0 | 0 |
 | final column type (checked in `pg_catalog`) | `bigint` | `bigint` |
 | data equal to source (independent checksum) | — | **yes** |
@@ -111,13 +118,29 @@ Widen `amount integer → bigint` on a 2,000,000-row table.
 The control arm is **not handicapped**: it runs the fastest naive form there is —
 a plain `TYPE` change with an implicit cast — on the same table, under the same
 workload, from the same starting state. Its 1,145 ms stall is what the naive
-approach costs when it is doing its best.
+approach costs when it is doing its best, and it is **not avoidable** by tuning:
+the table has to be rewritten under the lock.
 
-pgshift's 206 ms worst-case stall is the writers that queued behind **one**
-cutover lock-acquisition attempt before it timed out and yielded (`lock_timeout =
-200 ms`); the cutover then retried. The lock, once acquired, was held **3 ms** —
-the rename plus a trigger swap, with the reverse trigger's PL/pgSQL function
-pre-compiled *outside* the lock (a bug found and fixed — see below).
+pgshift's stall has two regimes, and both are reported because they answer
+different questions:
+
+- **Uncontended (the common case): 2.6 – 8.5 ms** across four runs, with the lock
+  acquired on the first attempt every time and held **3–4 ms**. The rename is a
+  few catalog updates; there is nothing else in the lock window.
+- **Contended: bounded by one `lock_timeout`.** If a long-running transaction
+  holds a conflicting lock, the cutover's request times out after
+  `cutover.lock_timeout_ms` (200 ms here) with SQLSTATE `55P03` and **retries**,
+  rather than queueing every subsequent query behind a waiting DDL. So the worst a
+  single attempt can cost writers is one `lock_timeout`, and between attempts the
+  table is completely free. Earlier in this project's development — when the
+  cutover mistakenly compiled a PL/pgSQL function *inside* the lock and so held it
+  114 ms — that regime was the common one, and the measured stall was 206 ms. That
+  is the number the fix eliminated, and it is what the bound looks like when it is
+  actually reached.
+
+Both figures are from committed artifacts; the 200 ms yield behaviour is
+independently reproducible with a held `ACCESS SHARE` lock (see
+[RUNBOOK](RUNBOOK.md#5-cutover--the-only-application-visible-step)).
 
 ### Per-phase write latency (treated arm, ms)
 
@@ -125,23 +148,29 @@ Latency is timed around the client's full round trip — connection, lock wait,
 commit — because that is what an application pays, and attributed to the phase in
 effect when each operation *completed*.
 
-| phase | p50 | p99 | p99.9 | max gap | ops |
-|---|---|---|---|---|---|
-| before (baseline) | 0.16 | 0.48 | 0.88 | 1.4 | 4,544 |
-| expand | 1.58 | 5.27 | — | 2.7 | 29 |
-| backfill | 0.18 | 1.00 | 4.04 | **42.3** | 55,771 |
-| verify | 0.20 | 1.45 | 127.58 | **658.9** | 23,150 |
-| cutover | 0.53 | **200.64** | 202.45 | **206.1** | 24,336 |
-| after | 0.55 | 1.30 | 5.74 | 5.8 | 4,592 |
+| phase | p50 | p99 | p99.9 | max gap |
+|---|---|---|---|---|
+| before (baseline) | 0.17 | 0.33 | 0.75 | 1.4 |
+| expand | 1.65 | 20.44 | — | 14.8 |
+| backfill | 0.22 | 1.21 | 3.92 | **19.5** |
+| verify | 0.21 | 1.49 | 1.83 | 2.5 |
+| cutover | 5.82 | 12.55 | — | **8.5** |
+| after | 0.20 | 0.50 | 2.24 | 2.9 |
 
-Reading this honestly: **the backfill is nearly invisible to writers** (p99 of
-1.00 ms, a 42 ms worst-case gap — a single chunk's row locks). **Cutover is the
-one phase writers feel**, and it feels it as a p99 of ~200 ms, exactly one
-`lock_timeout` — the queue that forms during the one attempt that had to yield.
-The **verify phase shows a 659 ms max-gap outlier** while its p99.9 is only
-127 ms; that single gap is one autovacuum/checkpoint interaction during the long
-read-heavy pass, not a lock the migration took, and it is reported rather than
-smoothed away.
+Reading this honestly: **the backfill is nearly invisible to writers** — a p99 of
+1.21 ms against a 0.33 ms baseline, and a 19.5 ms worst-case gap which is one
+chunk's row locks. **Verify is invisible too** (p99 1.49 ms), because its scan runs
+against the *replica*, which is the operational reason to verify there. **Cutover
+is the one phase writers feel**, and here it cost a p50 of 5.82 ms and a p99 of
+12.55 ms — the brief lock plus the reverse-trigger swap. Expand's 20 ms p99 is
+over only 29 operations, so it is a handful of samples rather than a distribution.
+
+The earlier, pre-fix run of this same benchmark showed a **659 ms max-gap outlier
+in verify** (against a p99.9 of 127 ms) and a 206 ms cutover gap. The verify
+outlier was an autovacuum/checkpoint interaction during a longer read pass, not a
+lock the migration took; it did not reproduce once the cutover stopped holding its
+lock for 114 ms. Reporting that it happened matters more than that it went away —
+a single 659 ms gap on a busy table is worth knowing about.
 
 ### Verification: 3 real faults caught, 20,000 lag-induced false alarms avoided
 
@@ -154,7 +183,7 @@ control** (no fence — what most tools ship).
 
 | trigger | independent checksum | re-check verifier | single-pass control |
 |---|---|---|---|
-| **correct** | equal | **equal** (0 mismatches, 80,000 lagging rows fenced) | **20,000 FALSE ALARMS** |
+| **correct** | equal | **equal** (0 mismatches, 20,000 lagging rows fenced) | **20,000 FALSE ALARMS** |
 | skip UPDATE | diverged | **20,000 mismatches** ✓ | 20,000 |
 | lossy cast | diverged | **20,000 mismatches** ✓ | 20,000 |
 | drop 6/7 of keys | diverged | **2,857 mismatches** ✓ | 20,000 |
@@ -162,10 +191,15 @@ control** (no fence — what most tools ship).
 The top row is the point. On a **correct** migration under replication lag, the
 single-pass verifier reports 20,000 mismatches — every lagging row, a flood of
 false corruption alarms that would abort a healthy migration. The re-check
-verifier recognises those 80,000 row-differences as version skew via `xmin`, waits
-for the replica to converge, and reports **clean**. The bottom three rows confirm
-it still catches genuine divergence — it is not simply silent. The `xmin` fence
-buys the gap between "clean" and "20,000 false alarms," measured, not asserted.
+verifier recognises all 20,000 as version skew via `xmin`, waits for the replica to
+converge, and reports **clean**. The bottom three rows confirm it still catches
+genuine divergence — it is not simply silent. The `xmin` fence buys the gap between
+"clean" and "20,000 false alarms," measured, not asserted.
+
+The fence is applied **symmetrically**, to equality as well as inequality, and a
+[dedicated regression test](internal/migrate/verify_fence_test.go) pins that:
+accepting value equality across two *different* tuple versions is a false negative,
+and a likely one. See bug #1 below.
 
 ### Backfill throttle: responds to replication lag, holds it lower
 
@@ -209,18 +243,87 @@ lost — reverted to data as of the cutover instant.
 Each was found by distrusting a number or a claim, and each is now pinned by a
 test.
 
-**1. The cutover held its lock 40× longer than necessary.** The first working
+**1. The verifier certified corrupt data when a stale replica value coincided with
+the primary's source — the worst bug in the project.** The `xmin` fence was applied
+only to *inequality*: the comparison did `if equal { continue }` before ever
+checking whether the two nodes were on the same tuple version. The reproduction is
+mundane, which is what makes it dangerous:
+
+```
+v1: (source=10, shadow=10)   correct; replica replays it
+v2: (source=10, shadow=99)   primary updates; broken trigger diverges the shadow
+                             replica still on v1, so it reports shadow=10
+```
+
+The verifier compares the primary's `source` (10) against the replica's `shadow`
+(10), calls it equal, **skips the row**, and reports `Equal=true` on a row that is
+diverged on the primary right now — so cutover proceeds on corrupt data. On any
+low-cardinality column (a status enum, a small integer, a boolean) a stale shadow
+coincides with the current source constantly, so this is not a corner case. I
+reproduced it directly in `psql` before fixing it. The rule is symmetric and now
+stated as such: **no comparison is evidence unless both nodes show the same tuple
+version** — same version + agree = cleared, same version + differ = confirmed,
+different version = nothing proven, re-check. Pinned by
+`TestFenceAppliesToEqualityNotJustInequality`, which asserts both that the row is
+*not* cleared while versions differ and that it *is* confirmed once the replica
+catches up.
+
+**2. A proven mismatch was downgraded to a suspect and could be "resolved" away.**
+The first pass computed `xminMatch` — i.e. proved a same-version disagreement — and
+then threw that verdict away (`suspects[k] = s.pRow`, dropping the flag), sending
+the row back through the re-check loop. If the workload then overwrote that row
+with a correct value, the next round saw agreement and cleared it: a defect that
+was demonstrably real when observed reported as clean. A same-version disagreement
+is a statement about a tuple version that existed, so no later round can overturn
+it; proven rows are now recorded immediately in a separate set and reported
+terminally.
+
+**3. Mismatch samples showed innocent rows instead of the offenders.** The report
+sampled 10 keys from *every* row that failed to clear, in random map order. With
+1,000 lagging rows and one real defect, the operator saw the actual offender with
+about 1% probability — and the rows they did see had *differing* xmins, directly
+contradicting the definition of a mismatch the report claimed to show. Deleted keys
+could appear too, rendering as empty strings. Samples now come only from the proven
+set.
+
+**4. `transient_diffs` counted round-observations, not rows.** It is the headline
+evidence number for "the lag path was exercised," and it was incremented on every
+re-check round — so with 40 rounds configured, one persistently lagging row could
+contribute up to 41. The reported figure was **80,000** for 20,000 rows. Now
+counted on the first pass only: **20,000**, which is the number of rows it claims
+to be.
+
+**5. The cutover held its lock 40× longer than necessary.** The first working
 cutover held `ACCESS EXCLUSIVE` for **114 ms**, and the write stall was 751 ms
 against a 200 ms `lock_timeout` — worse than the tool's own bound. The cause: the
 reverse trigger's PL/pgSQL **function was created inside the locked transaction**,
 so compiling a function was happening under the lock every writer was queued
 behind. `CREATE FUNCTION` needs no table lock, and PL/pgSQL resolves column names
 at execution time, so the function can be pre-created against a column layout that
-does not exist yet. Moving it outside the lock cut the hold to **3 ms** and the
-stall to 206 ms — inside the bound. The lesson generalises: the lock window should
-contain *only* what genuinely requires the lock.
+does not exist yet. Moving it outside the lock cut the hold to **3–4 ms** and made
+the uncontended stall single-digit milliseconds. The lesson generalises: the lock
+window should contain *only* what genuinely requires the lock.
 
-**2. Re-check-on-change, as first designed, defended against nothing.** The
+**6. A crash between the cutover commit and its state save was unrecoverable.**
+`SaveState` runs in its own transaction after the swap commits. A connection drop
+in that window left a cut-over *schema* with a state row still reading `verified` —
+and then re-running `cutover` retried the first rename, hit `42701
+duplicate_column` (non-retryable, hard failure), while `contract` simultaneously
+refused because the recorded phase was below `cutover`. Manual surgery was the only
+way out. `rollback` already trusted the catalog over the state row for exactly this
+reason; `cutover` now does too, detecting the cut-over layout and reconciling the
+bookkeeping instead of re-attempting the rename. Pinned by
+`TestCutoverReconcilesStateAfterCrash`, which simulates the crash by rewinding the
+state row.
+
+**7. A row keyed exactly `math.MinInt64` would never have been verified.** The
+chunk cursor was seeded at `math.MinInt64` with a `key > $1` predicate, so a row at
+that exact key was skipped by every pass — and a diverged row there would have
+returned `Equal=true`. The first chunk now uses `>=`. Unreachable in practice with
+an identity key; "unreachable in practice" is what every silent skip is called
+beforehand, and the fix is one comparison operator.
+
+**8. Re-check-on-change, as first designed, defended against nothing.** The
 verifier originally compared source and shadow *in the same row on the same node*,
 with `xmin`-based re-checking for rows that changed mid-scan. Measured on a live
 table it reported **0 changed rows** — and it always would, because two columns of
@@ -232,7 +335,7 @@ naive comparison genuinely produces false positives and the `xmin` fence is
 genuinely load-bearing. A benchmark reporting zero for the number that proves your
 mechanism works is the mechanism telling you it is pointed at the wrong problem.
 
-**3. A ten-byte message could have sized a 2 GB allocation.** `readMessage` reads
+**9. A ten-byte message could have sized a 2 GB allocation.** `readMessage` reads
 a length off the wire and allocates a body buffer from it — a length the *peer*
 controls. Without a cap, a corrupted or hostile length is a `make([]byte)` of that
 size, and the process dies of OOM while the connection looks healthy. Fixed with a
@@ -240,14 +343,14 @@ size, and the process dies of OOM while the connection looks healthy. Fixed with
 `int(length)-4` = a negative size). Both are pinned by `FuzzReadMessage`, which
 ran 2.86M executions clean.
 
-**4. NULL would have compared equal to a missing value.** The intra-row verifier's
+**10. NULL would have compared equal to a missing value.** The intra-row verifier's
 predicate started as `shadow <> cast(source)`. `NULL <> NULL` is `NULL`, which is
 not true, so a `<>` predicate silently drops every row where either side is NULL —
 including the un-backfilled rows where the shadow is NULL and the source is not. A
 verifier written that way reports "no mismatches" on a table full of un-backfilled
 rows. Fixed to `IS DISTINCT FROM`, which treats NULL as a comparable value.
 
-**5. The throttle "back-off" count conflated floor sleeps with real backoffs.**
+**11. The throttle "back-off" count conflated floor sleeps with real backoffs.**
 The first throttle experiment reported "200 throttle sleeps" for both arms — but
 that counted the 5 ms floor pause every backfill does between chunks, not the
 adaptive backoff. The throttled and unthrottled arms looked identical. Fixed by
@@ -256,12 +359,12 @@ actually distinguishes "the throttle engaged" from "the backfill paused its
 configured minimum." Now the throttled arm shows 18 back-offs and the unthrottled
 arm 0, which is the real signal.
 
-**6. `INSERT`'s row count would have been read as its OID.** `CommandComplete` for
+**12. `INSERT`'s row count would have been read as its OID.** `CommandComplete` for
 INSERT is `INSERT <oid> <rows>` — the count is the *last* field, not the second as
 it is for UPDATE/DELETE. A parser taking the second field reports the OID (usually
 0) as the rows affected. Fixed to take the last field; pinned by a table test.
 
-**7. The lag signal, read but not acted on, reported nothing.** The throttle
+**13. The lag signal, read but not acted on, reported nothing.** The throttle
 originally only *read* replication lag when `target_lag_ms > 0`. That meant the
 control arm (target 0) could not report the lag it let accumulate — the exact
 comparison the control exists to make. Fixed so the signal is always *measured*
@@ -403,15 +506,22 @@ pgshift/
 ## The claim, stated narrowly
 
 On one laptop against a local PostgreSQL 16 primary and streaming replica: pgshift
-widens a `write-hot` 2M-row `integer` column to `bigint` with a **3 ms** cutover
-lock hold and a **206 ms** worst-case write stall bounded by `lock_timeout`, where
-the naive `ALTER` stalls every writer for **1,145 ms**; its cross-node verifier,
-fenced on `xmin`, reports **zero** mismatches on a correct migration under induced
-lag that makes a single-pass verifier raise **20,000** false alarms, and catches
-every one of three injected dual-write faults; and rollback preserves data from
-all four pre-contract phases, each checked against `pg_catalog` and row checksums.
-It does **not** claim real-network latencies, multi-column migrations, index
-rebuilds, or that `contract` reclaims disk — those limits are listed above. The
-bugs in "Bugs found" are there because a control arm exhibited the failure or a
-measured number came out wrong, and I would rather that class of error keep being
-caught by the harness than by a reader.
+widens a write-hot 2M-row `integer` column to `bigint` holding its lock **3–4 ms**
+for a **2.6–8.5 ms** write stall, bounded by one **`lock_timeout`** under
+contention, where the naive `ALTER` stalls every writer for **1,145 ms** it cannot
+avoid; its cross-node verifier, fenced on `xmin` in both directions, reports
+**zero** mismatches on a correct migration under induced lag that makes a
+single-pass verifier raise **20,000** false alarms, and catches every one of three
+injected dual-write faults; and rollback preserves data from all four pre-contract
+phases, each checked against `pg_catalog` and row checksums. It does **not** claim
+real-network latencies, multi-column migrations, index rebuilds, or that `contract`
+reclaims disk — those limits are listed above.
+
+The "Bugs found" list is the part I would read first. Seven of its thirteen entries
+are bugs in the *verifier and the measurement rig* rather than in the migration
+logic — including one that certified corrupt data as equal, and one where a
+benchmark reporting `0` for its own key metric revealed that the mechanism it was
+testing could never fire. A verifier is a claim about detecting something that must
+never happen, so it is exactly the component whose bugs are invisible until someone
+attacks it deliberately. I would rather that class of error keep being caught by
+the harness and by review than by a reader.

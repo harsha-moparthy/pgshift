@@ -3,6 +3,7 @@ package migrate
 import (
 	"context"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/harsha-moparthy/pgshift/internal/pgwire"
@@ -88,15 +89,29 @@ type MismatchSample struct {
 //
 // Each tuple carries `xmin`, the id of the transaction that created its current
 // version, and that id is physically replicated — the same row version has the
-// same xmin on both nodes. So when the primary's source and the replica's shadow
-// disagree, xmin says which case it is:
+// same xmin on both nodes. That makes xmin the fence, and the rule is symmetric:
 //
-//   - values differ, xmin EQUAL on both nodes → the replica has replayed the very
-//     version the primary is showing, and they still disagree. No lag can explain
-//     that. It is a genuine dual-write defect. Reported as a mismatch.
-//   - values differ, xmin DIFFERENT → the two nodes are looking at different
-//     versions of the row; the replica is simply behind. Transient. The row is
-//     re-checked in a later round, after the replica has had time to catch up.
+//	NO comparison is evidence about the dual-write unless both nodes are showing
+//	the SAME tuple version.
+//
+// Three outcomes follow, and the third is the one that is easy to get wrong:
+//
+//   - same version, values agree → proven equal. Cleared.
+//   - same version, values differ → the replica has replayed the very version the
+//     primary is showing and they still disagree. No lag can explain that. A
+//     genuine dual-write defect, and the verdict is FINAL — a later round cannot
+//     overturn a statement about a version that existed.
+//   - different versions → nothing is proven, in EITHER direction. The row is
+//     re-checked after the replica catches up.
+//
+// Applying the fence only to inequality is a false negative, and a likely one. A
+// row at v1 reads (source=10, shadow=10); the primary updates it to v2 where a
+// broken trigger writes (source=10, shadow=99) — genuinely diverged; the replica
+// is still on v1 and reports shadow=10. Compare primary source=10 against replica
+// shadow=10 without checking xmin and the row "agrees", is skipped, and
+// verification passes on corrupt data. On any low-cardinality column — a status
+// enum, a small integer, a boolean — a stale shadow coincides with the current
+// source constantly, so this is not a corner case.
 //
 // The loop repeats until nothing is in doubt or MaxRecheckRounds is hit; rows
 // still on different versions at the bound are [VerifyResult.Unresolved], not
@@ -127,13 +142,21 @@ func (m *Migrator) verifyCrossNode(ctx context.Context) (VerifyResult, error) {
 	shadowCol := pgwire.QuoteIdent(p.ShadowColumnName())
 
 	// Primary chunk: the source cast to the target type, with the row's xmin.
-	primarySQL := fmt.Sprintf(`
+	//
+	// Two variants differing only in > vs >=. The first chunk uses >= so a row
+	// whose key is exactly math.MinInt64 is included; every later chunk uses > to
+	// advance past the previous chunk's last key. A single `>` form seeded at
+	// MinInt64 would silently never compare that row.
+	primaryTmpl := `
 SELECT t.%[1]s AS k, t.xmin::text AS xmin, (%[2]s)::text AS want, (%[2]s) IS NULL AS want_null
   FROM %[3]s AS t
- WHERE t.%[1]s > $1
+ WHERE t.%[1]s %[5]s $1
  ORDER BY t.%[1]s
- LIMIT %[4]d`,
-		keyCol, p.CastExpr("t."+pgwire.QuoteIdent(p.Column)), p.QualifiedTable(), p.Verify.ChunkSize)
+ LIMIT %[4]d`
+	primarySQL := fmt.Sprintf(primaryTmpl,
+		keyCol, p.CastExpr("t."+pgwire.QuoteIdent(p.Column)), p.QualifiedTable(), p.Verify.ChunkSize, ">")
+	primaryFirstSQL := fmt.Sprintf(primaryTmpl,
+		keyCol, p.CastExpr("t."+pgwire.QuoteIdent(p.Column)), p.QualifiedTable(), p.Verify.ChunkSize, ">=")
 
 	// Replica lookup: the shadow value and xmin for a set of keys.
 	replicaSQL := fmt.Sprintf(`
@@ -147,18 +170,35 @@ SELECT t.%[1]s AS k, t.xmin::text AS xmin, t.%[2]s::text AS shadow, t.%[2]s IS N
 		return res, nil
 	}
 
-	// suspects: keys that differed, with the primary's observed value/xmin.
+	// suspects: rows whose comparison is UNSETTLED (the nodes were on different
+	// tuple versions), to be re-checked once the replica catches up.
 	suspects := make(map[int64]pRow)
-	cursor := int64(-9223372036854775808)
+	// confirmed: rows PROVEN diverged (same tuple version on both nodes, values
+	// disagree). Held separately because such a verdict is final — re-checking it
+	// later is how a proven defect gets accidentally "resolved" by a subsequent
+	// write, which is a false negative on data that was corrupt when read.
+	confirmed := make(map[int64]pRow)
+
+	// The cursor starts BELOW math.MinInt64's row rather than at it, because the
+	// chunk predicate is `key > $1`: starting at MinInt64 would skip a row whose
+	// key is exactly MinInt64, and a diverged row there would never be compared.
+	// A separate first-chunk flag is cheaper and exact.
+	cursor := int64(math.MinInt64)
+	firstChunk := true
 
 	for {
 		if err := ctx.Err(); err != nil {
 			return res, err
 		}
-		prows, err := m.conn.QueryParams(ctx, primarySQL, cursor)
+		chunkSQL := primarySQL
+		if firstChunk {
+			chunkSQL = primaryFirstSQL
+		}
+		prows, err := m.conn.QueryParams(ctx, chunkSQL, cursor)
 		if err != nil {
 			return res, fmt.Errorf("pgshift: verify primary chunk at key > %d: %w", cursor, err)
 		}
+		firstChunk = false
 		if len(prows.Rows) == 0 {
 			break
 		}
@@ -182,11 +222,24 @@ SELECT t.%[1]s AS k, t.xmin::text AS xmin, t.%[2]s::text AS shadow, t.%[2]s IS N
 		}
 
 		// Read the same keys from the replica and compare.
-		diff, err := m.compareReplicaChunk(ctx, replicaSQL, keys, pByKey, &res)
+		diff, err := m.compareReplicaChunk(ctx, replicaSQL, keys, pByKey, &res, true)
 		if err != nil {
 			return res, err
 		}
+		// A first-pass row where the versions MATCHED and the values disagreed is
+		// already proven: the same tuple version disagrees on both nodes, which
+		// replication lag cannot explain, so no later round can overturn it.
+		//
+		// An earlier version dropped that verdict here — it copied only s.pRow into
+		// suspects and discarded xminMatch — which meant a proven defect was
+		// re-litigated in the next round and could be "resolved" by the workload
+		// happening to overwrite the row with a correct value. That is a false
+		// negative on data that was demonstrably corrupt at the moment it was read.
 		for k, s := range diff {
+			if s.xminMatch {
+				confirmed[k] = s.pRow
+				continue
+			}
 			suspects[k] = s.pRow
 		}
 
@@ -197,29 +250,41 @@ SELECT t.%[1]s AS k, t.xmin::text AS xmin, t.%[2]s::text AS shadow, t.%[2]s IS N
 		}
 	}
 
-	m.logf("verify: first pass compared %d rows in %d chunks against the replica, %d differed",
-		res.RowsCompared, res.Chunks, len(suspects))
+	m.logf("verify: first pass compared %d rows in %d chunks against the replica — "+
+		"%d proven diverged, %d unsettled (version skew)",
+		res.RowsCompared, res.Chunks, len(confirmed), len(suspects))
 
-	// Control arm: no xmin fence. Every difference is a mismatch, so lagging rows
-	// are reported as corruption. This is what a naive cross-node verifier does.
+	// Control arm: no xmin fence. Every row that did not clear counts as a
+	// mismatch, so lagging rows are reported as corruption. This is what a naive
+	// cross-node verifier does, and it is the behaviour the experiment measures.
 	if p.Verify.SinglePass {
-		samples := make(map[int64]pRow, len(suspects))
+		all := make(map[int64]pRow, len(suspects)+len(confirmed))
 		for k, s := range suspects {
-			samples[k] = s
+			all[k] = s
 		}
-		res.Mismatches = int64(len(suspects))
+		for k, s := range confirmed {
+			all[k] = s
+		}
+		res.Mismatches = int64(len(all))
 		res.Equal = res.Mismatches == 0
-		res.MismatchSamples = m.crossNodeSamples(ctx, replicaSQL, samples, 10)
+		res.MismatchSamples = m.crossNodeSamples(ctx, replicaSQL, all, 10)
 		res.Duration = time.Since(start)
 		res.DurationMS = res.Duration.Milliseconds()
 		m.stats.VerifyMismatch = res.Mismatches
 		return res, nil
 	}
 
-	// Re-check rounds: rows that differed are re-read on both nodes; a row whose
-	// xmin now matches (replica caught up) and whose values now agree is resolved,
-	// a row whose xmin matches but values still disagree is a confirmed mismatch,
-	// and a row still on a different version is carried to the next round.
+	// A first-pass proof is terminal: report it now rather than re-checking it.
+	// Continuing to re-check a same-version disagreement is how a proven defect
+	// gets "resolved" by a later write, which is a false negative.
+	if len(confirmed) > 0 {
+		return m.reportMismatches(ctx, replicaSQL, confirmed, &res, start)
+	}
+
+	// Re-check rounds for the UNSETTLED rows only. Each round re-reads both nodes:
+	// a row now on the same version with agreeing values is cleared, a row on the
+	// same version with disagreeing values is proven diverged, and a row still on
+	// different versions is carried forward.
 	rounds := p.Verify.MaxRecheckRounds
 	for round := 1; round <= rounds && len(suspects) > 0; round++ {
 		if err := ctx.Err(); err != nil {
@@ -257,41 +322,33 @@ SELECT t.%[1]s, t.xmin::text, (%[2]s)::text, (%[2]s) IS NULL
 		}
 
 		next := make(map[int64]pRow)
-		diff, err := m.compareReplicaChunk(ctx, replicaSQL, keys, pByKey, &res)
+		roundConfirmed := make(map[int64]pRow)
+		diff, err := m.compareReplicaChunk(ctx, replicaSQL, keys, pByKey, &res, false)
 		if err != nil {
 			return res, err
 		}
-		confirmed := 0
+		deleted := 0
 		for k := range suspects {
 			// A key the primary no longer returns was deleted between rounds; a
 			// migration is not responsible for rows that no longer exist.
 			if !present[k] {
+				deleted++
 				continue
 			}
 			d, stillDiff := diff[k]
 			if !stillDiff {
-				continue // resolved: values now agree
+				continue // cleared: same version on both nodes AND values agree
 			}
 			if d.xminMatch {
-				confirmed++
+				roundConfirmed[k] = pByKey[k]
 			} else {
 				next[k] = pByKey[k]
 			}
 		}
-		res.Mismatches = int64(confirmed)
-		m.logf("verify: recheck round %d — %d confirmed (same version, values disagree), %d still lagging",
-			round, confirmed, len(next))
-		if confirmed > 0 {
-			samples := make(map[int64]pRow, len(pByKey))
-			for k := range suspects {
-				samples[k] = pByKey[k]
-			}
-			res.Equal = false
-			res.MismatchSamples = m.crossNodeSamples(ctx, replicaSQL, samples, 10)
-			m.stats.VerifyMismatch = res.Mismatches
-			res.Duration = time.Since(start)
-			res.DurationMS = res.Duration.Milliseconds()
-			return res, nil
+		m.logf("verify: recheck round %d — %d proven diverged, %d deleted, %d still unsettled",
+			round, len(roundConfirmed), deleted, len(next))
+		if len(roundConfirmed) > 0 {
+			return m.reportMismatches(ctx, replicaSQL, roundConfirmed, &res, start)
 		}
 		suspects = next
 	}
@@ -307,6 +364,25 @@ SELECT t.%[1]s, t.xmin::text, (%[2]s)::text, (%[2]s) IS NULL
 	return res, nil
 }
 
+// reportMismatches finalises a failed verification from the PROVEN set only.
+//
+// Sampling from the proven set rather than from every row that failed to clear is
+// the difference between an operator seeing the offending rows and seeing ten
+// innocent still-lagging ones. An earlier version sampled the whole suspect map,
+// so with 1,000 lagging rows and 1 real defect the report showed the defect with
+// about 1% probability — and the sampled rows had differing xmins, contradicting
+// the very definition of a mismatch the report claimed to be showing.
+func (m *Migrator) reportMismatches(ctx context.Context, replicaSQL string,
+	proven map[int64]pRow, res *VerifyResult, start time.Time) (VerifyResult, error) {
+	res.Mismatches = int64(len(proven))
+	res.Equal = false
+	res.MismatchSamples = m.crossNodeSamples(ctx, replicaSQL, proven, 10)
+	m.stats.VerifyMismatch = res.Mismatches
+	res.Duration = time.Since(start)
+	res.DurationMS = res.Duration.Milliseconds()
+	return *res, nil
+}
+
 // pRow is one primary-side observation: the value the shadow should hold and the
 // tuple version (xmin) it was read at.
 type pRow struct {
@@ -315,19 +391,26 @@ type pRow struct {
 	wantNul bool
 }
 
-// diffResult is a row that differed between primary and replica, annotated with
-// whether the two nodes were on the same tuple version (xminMatch) — which is
-// what distinguishes a genuine mismatch from replication lag.
+// diffResult is a row whose comparison did not clear, annotated with whether the
+// two nodes were on the same tuple version — which is what distinguishes a
+// genuine mismatch from replication lag.
+//
+// xminMatch true means: same version on both nodes AND the values disagree. That
+// is a proven dual-write defect and no later round can invalidate it, because a
+// same-version disagreement is a statement about a tuple version that exists.
+// sameVersion is kept separately so a caller can tell "unsettled" (different
+// versions, nothing proven) from "confirmed".
 type diffResult struct {
 	pRow
-	xminMatch bool
+	xminMatch   bool
+	sameVersion bool
 }
 
 // compareReplicaChunk reads keys from the replica and returns the subset that
 // differs from the primary, annotated with whether the xmin matched (which
 // distinguishes a genuine mismatch from replication lag).
 func (m *Migrator) compareReplicaChunk(ctx context.Context, replicaSQL string, keys []int64,
-	pByKey map[int64]pRow, res *VerifyResult) (map[int64]diffResult, error) {
+	pByKey map[int64]pRow, res *VerifyResult, firstPass bool) (map[int64]diffResult, error) {
 	rrows, err := m.replica.QueryParams(ctx, replicaSQL, int64ArrayLiteral(keys))
 	if err != nil {
 		return nil, fmt.Errorf("pgshift: verify replica lookup: %w", err)
@@ -351,24 +434,55 @@ func (m *Migrator) compareReplicaChunk(ctx context.Context, replicaSQL string, k
 	for k, ps := range pByKey {
 		rv, ok := rByKey[k]
 		if !ok {
-			// Row absent on the replica: it has not replayed the insert yet.
-			// Transient lag, re-check.
-			res.TransientDiffs++
-			m.stats.VerifyChanged++
-			out[k] = diffResult{pRow: ps, xminMatch: false}
+			// Row absent on the replica: either it has not replayed the insert
+			// yet, or the row was deleted on the primary between the two reads.
+			// Both are unsettled rather than wrong, so it is carried with
+			// xminMatch=false; a row deleted on the primary is dropped by the
+			// next round's presence check.
+			out[k] = diffResult{pRow: ps, xminMatch: false, sameVersion: false}
 			continue
 		}
-		// Compare values with NULL-aware equality.
+
+		// THE FENCE APPLIES TO EQUALITY TOO, and this is the subtle half.
+		//
+		// Cross-node mode reads the primary's SOURCE and the replica's SHADOW.
+		// Neither a "differs" nor an "agrees" observation is evidence about the
+		// dual-write unless both nodes are showing the SAME tuple version —
+		// because the two values come from different rows-in-time otherwise.
+		//
+		// An earlier version returned early on value equality without checking
+		// xmin, and that was a false negative with a concrete reproduction: a row
+		// at v1 is (source=10, shadow=10); the primary updates it to v2 where a
+		// broken trigger writes (source=10, shadow=99) — genuinely diverged; the
+		// replica is still on v1 and reports shadow=10. Comparing primary
+		// source=10 against replica shadow=10 yields "equal", the row is skipped,
+		// and verification passes on corrupt data. It is not a rare shape: on any
+		// low-cardinality column (a status enum, a small integer, a boolean) a
+		// stale shadow coincides with the current source constantly.
+		//
+		// So a row is CLEARED only when the versions match and the values agree.
+		// Same version + values differ is a confirmed mismatch. Different version
+		// is unsettled either way, and is re-checked once the replica catches up.
+		sameVersion := ps.xminP == rv.xmin
 		equal := (ps.wantNul && rv.nul) || (!ps.wantNul && !rv.nul && ps.want == rv.val)
-		if equal {
+
+		if sameVersion && equal {
+			continue // proven equal: same tuple version on both nodes, values agree
+		}
+		if !sameVersion {
+			// Unsettled: the nodes are looking at different versions of the row,
+			// so nothing is proven. Counted as a transient lag observation only on
+			// the first pass (see firstPass) so the metric counts ROWS, not
+			// round-observations.
+			if firstPass {
+				res.TransientDiffs++
+				m.stats.VerifyChanged++
+			}
+			out[k] = diffResult{pRow: ps, xminMatch: false, sameVersion: false}
 			continue
 		}
-		xminMatch := ps.xminP == rv.xmin
-		if !xminMatch {
-			res.TransientDiffs++
-			m.stats.VerifyChanged++
-		}
-		out[k] = diffResult{pRow: ps, xminMatch: xminMatch}
+		// Same version, values differ: no amount of replication lag explains this.
+		out[k] = diffResult{pRow: ps, xminMatch: true, sameVersion: true}
 	}
 	return out, nil
 }

@@ -268,6 +268,54 @@ func mustPhase(t *testing.T, m *Migrator, ctx context.Context) {
 	}
 }
 
+// TestCutoverReconcilesStateAfterCrash covers the window where the swap commits
+// but the state save does not.
+//
+// SaveState runs in its own transaction after the cutover transaction commits, so
+// a connection drop between them leaves a cut-over SCHEMA with a state row still
+// reading "verified". Re-running cutover used to attempt the first rename again
+// and fail with 42701 duplicate_column — non-retryable — while contract refused
+// because the recorded phase was below cutover. Unrecoverable without manual
+// surgery. The crash is simulated by rewinding the state row after a successful
+// cutover, which reproduces exactly that on-disk state.
+func TestCutoverReconcilesStateAfterCrash(t *testing.T) {
+	ctx := context.Background()
+	c := testConn(t, "pgshift-test")
+	defer c.Close()
+	if err := EnsureState(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	table := "it_cutover_crash"
+	seedTestTable(t, c, table, 1000)
+	p := testPlan(table)
+	_ = DeleteState(ctx, c, p.Name)
+	m := New(c, &p)
+
+	mustPhase(t, m, ctx) // through cutover
+
+	// Simulate the crash: the schema is cut over, but rewind the recorded phase to
+	// what it was before the (lost) save.
+	if err := SaveState(ctx, c, &p, PhaseVerified, "", 0, "simulated crash before cutover state save"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Re-running cutover must reconcile from the catalog, not fail.
+	if err := m.Cutover(ctx); err != nil {
+		t.Fatalf("cutover on an already-cut-over schema must reconcile the state row, not fail: %v", err)
+	}
+	st, err := LoadState(ctx, c, p.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Phase != PhaseCutOver {
+		t.Errorf("phase after reconciliation = %q, want cutover", st.Phase)
+	}
+	// And contract must now be permitted (it was refused before the fix).
+	if err := m.Contract(ctx, true); err != nil {
+		t.Errorf("contract should be permitted after reconciliation: %v", err)
+	}
+}
+
 // TestCrossNodeVerifyCatchesFault runs the cross-node verifier against a
 // fault-injected trigger and confirms it reports a mismatch — the core
 // correctness claim, exercised end to end. Requires a replica.

@@ -90,7 +90,7 @@ jobs:
           PGSHIFT_TEST_PORT: '5514'
           PGSHIFT_TEST_REPLICA_PORT: '5515'
           PGSHIFT_TEST_PASSWORD: pgshift
-        run: go test ./internal/migrate/ -run 'FullCycle|Preflight|Rollback|CrossNode' -race -count=1 -v
+        run: go test ./internal/migrate/ -race -count=1 -v
 
       # The evidence drills, re-run on this cluster so the README's correctness
       # claims (not its absolute latencies) are re-verified continuously.

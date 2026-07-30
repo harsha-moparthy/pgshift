@@ -97,7 +97,7 @@ cluster-status:
 # Integration tests against the running cluster. Brings it up first.
 .PHONY: test-integration
 test-integration: cluster-up build
-	$(GO) test ./internal/migrate/ -run 'Integration|FullCycle|Preflight|Rollback|CrossNode|Backfill' -count=1 -v
+	$(GO) test ./internal/migrate/ -count=1 -v
 
 # --- measurements -----------------------------------------------------------
 
@@ -139,7 +139,7 @@ bench-rollback: cluster-up build
 # bringing up its own Postgres.
 .PHONY: selfcheck
 selfcheck: cluster-up build
-	$(GO) test ./internal/migrate/ -run 'FullCycle|Preflight|Rollback|CrossNode' -count=1
+	$(GO) test ./internal/migrate/ -count=1
 	$(BIN)/shiftbench -mode faults   -out $(RESULTS)
 	$(BIN)/shiftbench -mode rollback -out $(RESULTS)
 	@echo "selfcheck passed"

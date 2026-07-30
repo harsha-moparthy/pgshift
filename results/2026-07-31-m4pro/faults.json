@@ -10,7 +10,7 @@
       "recheck_equal": true,
       "recheck_mismatches": 0,
       "recheck_unresolved": 0,
-      "recheck_transient_diffs": 80000,
+      "recheck_transient_diffs": 20000,
       "single_pass_equal": false,
       "single_pass_mismatches": 20000
     },
@@ -22,7 +22,7 @@
       "recheck_equal": false,
       "recheck_mismatches": 20000,
       "recheck_unresolved": 0,
-      "recheck_transient_diffs": 80000,
+      "recheck_transient_diffs": 20000,
       "single_pass_equal": false,
       "single_pass_mismatches": 20000
     },
@@ -34,7 +34,7 @@
       "recheck_equal": false,
       "recheck_mismatches": 20000,
       "recheck_unresolved": 0,
-      "recheck_transient_diffs": 80000,
+      "recheck_transient_diffs": 20000,
       "single_pass_equal": false,
       "single_pass_mismatches": 20000
     },
@@ -46,7 +46,7 @@
       "recheck_equal": false,
       "recheck_mismatches": 2857,
       "recheck_unresolved": 0,
-      "recheck_transient_diffs": 80000,
+      "recheck_transient_diffs": 20000,
       "single_pass_equal": false,
       "single_pass_mismatches": 20000
     }

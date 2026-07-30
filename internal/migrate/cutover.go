@@ -64,6 +64,27 @@ func (m *Migrator) Cutover(ctx context.Context) error {
 		return nil
 	}
 
+	// Probe the CATALOG before acting, not just the state row.
+	//
+	// SaveState runs in its own transaction after the swap commits, so a
+	// connection drop in that window leaves the schema cut over while the state
+	// row still says "verified". Re-running cutover would then attempt the first
+	// rename again, hit 42701 duplicate_column (the old-column name already
+	// exists), and fail hard and non-retryably — while contract simultaneously
+	// refuses because the recorded phase is below cutover. That state is
+	// unrecoverable without manual surgery, so the fix is to detect it and simply
+	// finish the bookkeeping. Rollback already trusts the catalog over the state
+	// row for exactly this reason; cutover must too.
+	if _, oldExists, err := InspectColumn(ctx, m.conn, p.Schema, p.Table, old); err != nil {
+		return err
+	} else if oldExists {
+		m.logf("cutover: the catalog already shows a cut-over schema (column %s exists) while the state "+
+			"row says %s — a previous run committed the swap and died before saving state. "+
+			"Recording phase=cutover rather than re-attempting the rename.", old, st.Phase)
+		return SaveState(ctx, m.conn, p, PhaseCutOver, "", m.stats.RowsBackfilled,
+			"cut over by an earlier run; state reconciled from the catalog")
+	}
+
 	// The rename statements. Three renames, not two: the source column moves out
 	// of the way first, because SQL has no atomic swap and a direct
 	// shadow -> column rename would collide with the existing name.
