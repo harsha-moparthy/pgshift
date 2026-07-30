@@ -32,8 +32,16 @@ jobs:
           # found" warning for a file that correctly does not exist.
           cache: false
 
+      # A block scalar, not an inline one: the message below contains a
+      # colon-space, which YAML reads as a nested mapping inside a plain scalar and
+      # rejects the whole workflow file before any job starts.
       - name: format
-        run: test -z "$(gofmt -l .)" || { echo "gofmt: these files need formatting:"; gofmt -l .; exit 1; }
+        run: |
+          test -z "$(gofmt -l .)" || {
+            echo "gofmt: these files need formatting:"
+            gofmt -l .
+            exit 1
+          }
 
       - name: vet
         run: go vet ./...
