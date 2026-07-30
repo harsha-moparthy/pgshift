@@ -1,0 +1,57 @@
+{
+  "mode": "rollback",
+  "drills": [
+    {
+      "from_phase": "expanded",
+      "actions": [
+        "dropped dual-write trigger pgshift_dw_rb_expanded",
+        "dropped shadow column pgshift_amount_new",
+        "removed state row"
+      ],
+      "schema_clean": true,
+      "source_type_after": "integer",
+      "data_preserved": true,
+      "note": "source column byte-identical before and after"
+    },
+    {
+      "from_phase": "backfilled",
+      "actions": [
+        "dropped dual-write trigger pgshift_dw_rb_backfilled",
+        "dropped shadow column pgshift_amount_new",
+        "removed state row"
+      ],
+      "schema_clean": true,
+      "source_type_after": "integer",
+      "data_preserved": true,
+      "note": "source column byte-identical before and after"
+    },
+    {
+      "from_phase": "verified",
+      "actions": [
+        "dropped dual-write trigger pgshift_dw_rb_verified",
+        "dropped shadow column pgshift_amount_new",
+        "removed state row"
+      ],
+      "schema_clean": true,
+      "source_type_after": "integer",
+      "data_preserved": true,
+      "note": "source column byte-identical before and after"
+    },
+    {
+      "from_phase": "cutover",
+      "actions": [
+        "renamed amount -\u003e pgshift_amount_new and pgshift_amount_old -\u003e amount (columns swapped back)",
+        "dropped reverse dual-write trigger",
+        "restored forward dual-write trigger",
+        "dropped dual-write trigger pgshift_dw_rb_cutover",
+        "dropped shadow column pgshift_amount_new",
+        "removed state row"
+      ],
+      "schema_clean": true,
+      "source_type_after": "integer",
+      "data_preserved": true,
+      "post_cutover_write_preserved": true,
+      "note": "post-cutover write preserved through rollback by the reverse trigger"
+    }
+  ]
+}

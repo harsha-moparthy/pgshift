@@ -1,0 +1,109 @@
+name: ci
+
+# Two jobs, mirroring the Makefile's split.
+#
+#   unit    — offline, no database. The pgwire codec, the SCRAM exchange (pinned
+#             to the RFC 7677 vector), plan validation, identifier quoting and the
+#             latency maths, plus a fuzz pass over the wire message reader. This is
+#             the correctness suite, and it needs nothing installed.
+#
+#   cluster — brings up a real PostgreSQL primary and a streaming replica with the
+#             repo's OWN scripts/cluster.sh (the same script a developer runs
+#             locally, not a re-transcription of it), then runs the integration
+#             tests and the fault + rollback drills against them. This is where the
+#             cross-node verification and the zero-downtime claims are re-checked
+#             on real replication rather than trusted from a README.
+on:
+  push:
+  pull_request:
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26'
+          check-latest: true
+          # Zero external dependencies, so there is no go.sum and nothing to
+          # cache. Leaving the cache on logs a spurious "Dependencies file is not
+          # found" warning for a file that correctly does not exist.
+          cache: false
+
+      - name: format
+        run: test -z "$(gofmt -l .)" || { echo "gofmt: these files need formatting:"; gofmt -l .; exit 1; }
+
+      - name: vet
+        run: go vet ./...
+
+      - name: build
+        run: go build ./...
+
+      # The race detector is not optional: the workload harness has many
+      # goroutines recording into shared recorders, and a race there corrupts a
+      # reported number intermittently rather than crashing.
+      - name: unit tests (race)
+        run: go test ./... -race -count=1
+
+      # Fuzz the wire message reader, where a bounds bug corrupts every subsequent
+      # message on a connection silently instead of failing loudly.
+      - name: fuzz wire reader
+        run: go test ./internal/pgwire/ -run=Fuzz -fuzz=FuzzReadMessage -fuzztime=20s
+
+  cluster:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26'
+          check-latest: true
+          cache: false
+
+      # The runner ships PostgreSQL 16 client+server under /usr/lib/postgresql/16;
+      # cluster.sh adds that to PATH itself. Ensure the package is present.
+      - name: ensure postgresql 16
+        run: |
+          if ! ls /usr/lib/postgresql/16/bin/initdb >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y postgresql-16
+          fi
+
+      # The SAME script a developer runs locally, not a hand-copied set of steps.
+      # initdb a primary on 5514, pg_basebackup a streaming replica on 5515, with
+      # SCRAM auth and the pg_monitor + replay-control grants the tool needs.
+      - name: bring up primary + streaming replica
+        run: ./scripts/cluster.sh up
+
+      - name: cluster status
+        run: ./scripts/cluster.sh status
+
+      # Integration tests: the full expand/backfill/verify/cutover/contract cycle,
+      # the preflight guards, rollback from every phase, and cross-node verify
+      # catching a fault — all asserting from pg_catalog and row data, not from the
+      # tool's own reports.
+      - name: integration tests
+        env:
+          PGSHIFT_TEST_PORT: '5514'
+          PGSHIFT_TEST_REPLICA_PORT: '5515'
+          PGSHIFT_TEST_PASSWORD: pgshift
+        run: go test ./internal/migrate/ -run 'FullCycle|Preflight|Rollback|CrossNode' -race -count=1 -v
+
+      # The evidence drills, re-run on this cluster so the README's correctness
+      # claims (not its absolute latencies) are re-verified continuously.
+      - name: fault-injection + rollback drills
+        env:
+          PGSHIFT_PORT: '5514'
+          PGSHIFT_REPLICA_PORT: '5515'
+          PGSHIFT_PASSWORD: pgshift
+        run: |
+          go build -o bin/shiftbench ./cmd/shiftbench
+          ./bin/shiftbench -mode faults   -out results/ci
+          ./bin/shiftbench -mode rollback -out results/ci
+
+      - name: tear down
+        if: always()
+        run: ./scripts/cluster.sh destroy

@@ -1,0 +1,31 @@
+# Compiled binaries, anchored to the repo root with a leading slash: bare names
+# would also match the cmd/pgshift and cmd/shiftbench SOURCE directories, which
+# is the mistake that silently excludes them from a commit.
+/bin/
+/pgshift
+/shiftbench
+
+# Go build/test artifacts
+*.test
+*.out
+coverage.*
+
+# The throwaway Postgres clusters and their generated superuser password live
+# here. Never committed — they are recreated by scripts/cluster.sh, and the
+# password is random per run.
+/run/
+
+# Transient benchmark output. results/ itself is NOT ignored: the numbers in the
+# README are reproduced from committed run artifacts, so a reader can check them
+# without a Postgres. Only the ad-hoc run-<timestamp> directories the Makefile
+# creates are excluded.
+/results/run-*/
+/results/run/
+
+# Scratch test files. Audit/verification passes create these to demonstrate a
+# bug and are supposed to delete them; ignoring the pattern means one that
+# escapes cleanup cannot be committed by a `git add -A`.
+zz_*_test.go
+zz_*.go
+
+.DS_Store

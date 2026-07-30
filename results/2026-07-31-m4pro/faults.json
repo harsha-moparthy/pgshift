@@ -1,0 +1,54 @@
+{
+  "mode": "faults",
+  "rows": 200000,
+  "cases": [
+    {
+      "fault": "",
+      "description": "correct trigger: must verify clean, and must NOT flag lagging rows",
+      "rows_updated_after_backfill": 20000,
+      "independent_equal": true,
+      "recheck_equal": true,
+      "recheck_mismatches": 0,
+      "recheck_unresolved": 0,
+      "recheck_transient_diffs": 80000,
+      "single_pass_equal": false,
+      "single_pass_mismatches": 20000
+    },
+    {
+      "fault": "skip_update",
+      "description": "handles INSERT but not UPDATE: rows updated after backfill diverge",
+      "rows_updated_after_backfill": 20000,
+      "independent_equal": false,
+      "recheck_equal": false,
+      "recheck_mismatches": 20000,
+      "recheck_unresolved": 0,
+      "recheck_transient_diffs": 80000,
+      "single_pass_equal": false,
+      "single_pass_mismatches": 20000
+    },
+    {
+      "fault": "lossy",
+      "description": "truncating cast: every backfilled value wrong",
+      "rows_updated_after_backfill": 20000,
+      "independent_equal": false,
+      "recheck_equal": false,
+      "recheck_mismatches": 20000,
+      "recheck_unresolved": 0,
+      "recheck_transient_diffs": 80000,
+      "single_pass_equal": false,
+      "single_pass_mismatches": 20000
+    },
+    {
+      "fault": "drop_high_keys",
+      "description": "skips 6/7 of keys: divergence concentrated in a key range",
+      "rows_updated_after_backfill": 20000,
+      "independent_equal": false,
+      "recheck_equal": false,
+      "recheck_mismatches": 2857,
+      "recheck_unresolved": 0,
+      "recheck_transient_diffs": 80000,
+      "single_pass_equal": false,
+      "single_pass_mismatches": 20000
+    }
+  ]
+}

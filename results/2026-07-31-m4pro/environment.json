@@ -1,0 +1,7 @@
+{
+  "go_version": "go1.26.5",
+  "platform": "darwin/arm64",
+  "server_version": "16.14 (Homebrew)",
+  "standbys": 1,
+  "replication_state": "streaming"
+}

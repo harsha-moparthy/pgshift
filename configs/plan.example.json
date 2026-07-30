@@ -1,0 +1,32 @@
+{
+  "name": "widen_amount_to_bigint",
+  "schema": "public",
+  "table": "ledger",
+  "column": "amount",
+  "new_type": "bigint",
+  "primary_key": "id",
+
+  "//backfill": "chunk_size is small because one chunk is one transaction holding row locks: its size is how long a production writer touching those rows waits. target_lag_ms throttles on replication lag, which a backfill generates WAL fast enough to outrun.",
+  "backfill": {
+    "chunk_size": 2000,
+    "sleep_ms": 10,
+    "max_sleep_ms": 2000,
+    "target_lag_ms": 1000,
+    "target_latency_ms": 25,
+    "max_retries": 5
+  },
+
+  "//verify": "max_recheck_rounds bounds the re-check-on-change loop. On a continuously-written table some rows keep changing, so rows still unsettled at the bound are reported as unresolved rather than as equal.",
+  "verify": {
+    "chunk_size": 5000,
+    "sleep_ms": 5,
+    "max_recheck_rounds": 8
+  },
+
+  "//cutover": "lock_timeout_ms is the most important number here. The rename is microseconds; the LOCK WAIT is the risk, because once the DDL's ACCESS EXCLUSIVE request is queued every later query queues behind it. A short timeout means writers block for at most this long per attempt.",
+  "cutover": {
+    "lock_timeout_ms": 200,
+    "max_attempts": 20,
+    "retry_sleep_ms": 500
+  }
+}

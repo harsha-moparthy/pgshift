@@ -1,0 +1,264 @@
+{
+  "mode": "control",
+  "rows": 2000000,
+  "workers": 16,
+  "rps": 3000,
+  "alter_duration_ms": 1148,
+  "write_stall_ms": 1144.688583,
+  "description": "naive ALTER TABLE ... TYPE bigint under sustained writes; the table is rewritten under ACCESS EXCLUSIVE and every writer blocks for the rewrite",
+  "phases": {
+    "after": {
+      "phase": "after",
+      "overall": {
+        "count": 4501,
+        "retained": 4501,
+        "min_ms": 0.065,
+        "p50_ms": 0.151,
+        "p90_ms": 0.192,
+        "p99_ms": 5.294,
+        "p999_ms": 6.385,
+        "max_ms": 6.512,
+        "mean_ms": 0.235,
+        "max_gap_ms": 1.553458,
+        "window_ms": 1494.641
+      },
+      "inserts": 909,
+      "updates": 2732,
+      "selects": 860,
+      "by_op": {
+        "insert": {
+          "count": 909,
+          "retained": 909,
+          "min_ms": 0.087,
+          "p50_ms": 0.15,
+          "p90_ms": 0.186,
+          "p99_ms": 5.294,
+          "p999_ms": 6.385,
+          "max_ms": 6.385,
+          "mean_ms": 0.242,
+          "max_gap_ms": 10.296458,
+          "window_ms": 1492.662625
+        },
+        "select": {
+          "count": 860,
+          "retained": 860,
+          "min_ms": 0.065,
+          "p50_ms": 0.119,
+          "p90_ms": 0.142,
+          "p99_ms": 5.297,
+          "p999_ms": 6.331,
+          "max_ms": 6.331,
+          "mean_ms": 0.204,
+          "max_gap_ms": 9.182791,
+          "window_ms": 1490.607333
+        },
+        "update": {
+          "count": 2732,
+          "retained": 2732,
+          "min_ms": 0.092,
+          "p50_ms": 0.159,
+          "p90_ms": 0.2,
+          "p99_ms": 5.184,
+          "p999_ms": 6.436,
+          "max_ms": 6.512,
+          "mean_ms": 0.243,
+          "max_gap_ms": 3.622875,
+          "window_ms": 1494.393042
+        }
+      }
+    },
+    "baseline": {
+      "phase": "baseline",
+      "overall": {
+        "count": 2191,
+        "retained": 2191,
+        "min_ms": 0.086,
+        "p50_ms": 0.169,
+        "p90_ms": 0.265,
+        "p99_ms": 1.661,
+        "p999_ms": 19.272,
+        "max_ms": 22.309,
+        "mean_ms": 0.326,
+        "max_gap_ms": 4.243042,
+        "window_ms": 718.0315
+      },
+      "inserts": 437,
+      "updates": 1290,
+      "selects": 464,
+      "by_op": {
+        "insert": {
+          "count": 437,
+          "retained": 437,
+          "min_ms": 0.119,
+          "p50_ms": 0.17,
+          "p90_ms": 0.257,
+          "p99_ms": 0.944,
+          "p999_ms": 17.484,
+          "max_ms": 17.484,
+          "mean_ms": 0.304,
+          "max_gap_ms": 15.158917,
+          "window_ms": 712.087542
+        },
+        "select": {
+          "count": 464,
+          "retained": 464,
+          "min_ms": 0.086,
+          "p50_ms": 0.129,
+          "p90_ms": 0.2,
+          "p99_ms": 0.487,
+          "p999_ms": 7.554,
+          "max_ms": 7.554,
+          "mean_ms": 0.164,
+          "max_gap_ms": 9.348833,
+          "window_ms": 717.946709
+        },
+        "update": {
+          "count": 1290,
+          "retained": 1290,
+          "min_ms": 0.125,
+          "p50_ms": 0.18,
+          "p90_ms": 0.279,
+          "p99_ms": 7.994,
+          "p999_ms": 22.082,
+          "max_ms": 22.309,
+          "mean_ms": 0.391,
+          "max_gap_ms": 3.157208,
+          "window_ms": 713.788458
+        }
+      }
+    },
+    "before": {
+      "phase": "before",
+      "overall": {
+        "count": 4501,
+        "retained": 4501,
+        "min_ms": 0.09,
+        "p50_ms": 0.169,
+        "p90_ms": 0.247,
+        "p99_ms": 0.559,
+        "p999_ms": 1.142,
+        "max_ms": 1.785,
+        "mean_ms": 0.186,
+        "max_gap_ms": 1.886292,
+        "window_ms": 1499.66325
+      },
+      "inserts": 897,
+      "updates": 2700,
+      "selects": 904,
+      "by_op": {
+        "insert": {
+          "count": 897,
+          "retained": 897,
+          "min_ms": 0.117,
+          "p50_ms": 0.164,
+          "p90_ms": 0.24,
+          "p99_ms": 0.752,
+          "p999_ms": 1.352,
+          "max_ms": 1.352,
+          "mean_ms": 0.187,
+          "max_gap_ms": 11.181291,
+          "window_ms": 1498.770875
+        },
+        "select": {
+          "count": 904,
+          "retained": 904,
+          "min_ms": 0.09,
+          "p50_ms": 0.137,
+          "p90_ms": 0.19,
+          "p99_ms": 0.231,
+          "p999_ms": 1.169,
+          "max_ms": 1.169,
+          "mean_ms": 0.144,
+          "max_gap_ms": 10.665875,
+          "window_ms": 1496.6515
+        },
+        "update": {
+          "count": 2700,
+          "retained": 2700,
+          "min_ms": 0.113,
+          "p50_ms": 0.181,
+          "p90_ms": 0.257,
+          "p99_ms": 0.575,
+          "p999_ms": 1.142,
+          "max_ms": 1.785,
+          "mean_ms": 0.199,
+          "max_gap_ms": 3.370959,
+          "window_ms": 1499.626375
+        }
+      }
+    },
+    "naive_alter": {
+      "phase": "naive_alter",
+      "overall": {
+        "count": 25,
+        "retained": 25,
+        "min_ms": 0.112,
+        "p50_ms": 1142.961,
+        "p90_ms": 1146.971,
+        "p99_ms": 1147.275,
+        "p999_ms": 1147.275,
+        "max_ms": 1147.275,
+        "mean_ms": 733.713,
+        "max_gap_ms": 1144.688583,
+        "window_ms": 1152.057084
+      },
+      "inserts": 4,
+      "updates": 17,
+      "selects": 4,
+      "by_op": {
+        "insert": {
+          "count": 4,
+          "retained": 4,
+          "min_ms": 3.267,
+          "p50_ms": 4.283,
+          "p90_ms": 1146.971,
+          "p99_ms": 1146.971,
+          "p999_ms": 1146.971,
+          "max_ms": 1146.971,
+          "mean_ms": 573.913,
+          "max_gap_ms": 3.486208,
+          "window_ms": 6.903792
+        },
+        "select": {
+          "count": 4,
+          "retained": 4,
+          "min_ms": 0.112,
+          "p50_ms": 1142.281,
+          "p90_ms": 1147.087,
+          "p99_ms": 1147.087,
+          "p999_ms": 1147.087,
+          "max_ms": 1147.087,
+          "mean_ms": 858.813,
+          "max_gap_ms": 1144.70525,
+          "window_ms": 1149.52275
+        },
+        "update": {
+          "count": 17,
+          "retained": 17,
+          "min_ms": 0.141,
+          "p50_ms": 1143.949,
+          "p90_ms": 1146.394,
+          "p99_ms": 1147.275,
+          "p999_ms": 1147.275,
+          "max_ms": 1147.275,
+          "mean_ms": 741.877,
+          "max_gap_ms": 1145.529292,
+          "window_ms": 1152.040417
+        }
+      }
+    }
+  },
+  "overall": {
+    "count": 11218,
+    "retained": 11218,
+    "min_ms": 0.065,
+    "p50_ms": 0.16,
+    "p90_ms": 0.238,
+    "p99_ms": 1.958,
+    "p999_ms": 1143.949,
+    "max_ms": 1147.275,
+    "mean_ms": 1.868,
+    "max_gap_ms": 1144.688583,
+    "window_ms": 4866.795792
+  }
+}

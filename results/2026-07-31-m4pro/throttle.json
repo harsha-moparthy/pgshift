@@ -1,0 +1,30 @@
+{
+  "mode": "throttle",
+  "rows": 400000,
+  "standbys": 1,
+  "skipped": false,
+  "arms": [
+    {
+      "name": "throttled",
+      "target_lag_ms": 100,
+      "duration_ms": 9258,
+      "throttle_sleeps": 200,
+      "throttle_backoffs": 18,
+      "throttle_total_ms": 3440,
+      "max_observed_lag_ms": 1143,
+      "chunks": 202,
+      "rows": 400000
+    },
+    {
+      "name": "unthrottled",
+      "target_lag_ms": 0,
+      "duration_ms": 6909,
+      "throttle_sleeps": 200,
+      "throttle_backoffs": 0,
+      "throttle_total_ms": 1000,
+      "max_observed_lag_ms": 1423,
+      "chunks": 202,
+      "rows": 400000
+    }
+  ]
+}
